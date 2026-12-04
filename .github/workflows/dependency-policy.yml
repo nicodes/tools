@@ -26,8 +26,7 @@ concurrency:
 jobs:
   auto-merge:
     name: Apply dependency policy
-    if: github.ref == 'refs/heads/main' && (github.event_name != 'pull_request_target' || (github.event.pull_request.user.login == 'dependabot[bot]'
-      && github.event.pull_request.draft == false))
+    if: "${{ (github.ref == 'refs/heads/main' && (github.event_name != 'pull_request_target' || (github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.draft == false))) && (github.event_name != 'workflow_run' || !(startsWith(github.event.workflow_run.display_title, 'Draft PR #') || startsWith(github.event.workflow_run.display_title, 'Build and test \u00b7 Draft PR #'))) }}"
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
