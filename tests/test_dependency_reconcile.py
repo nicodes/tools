@@ -98,7 +98,7 @@ class MergeBoundaries(unittest.TestCase):
                        'managed_dependencies': [], 'sensitive_dependencies': []}
         self.repo, self.head, self.base, self.merged = 'example/widget', 'a'*40, 'b'*40, 'c'*40
         self.pull = {'state': 'open', 'draft': False, 'user': {'login': 'dependabot[bot]'},
-                     'base': {'ref': 'main'}, 'head': {'sha': self.head, 'repo': {'full_name': self.repo}}}
+                     'base': {'ref': 'main'}, 'head': {'sha': self.head, 'repo': {'full_name': self.repo}}, 'mergeable': True}
         self.receipt = {'tree': 'd'*40}
         self.commit = {'parents': [{'sha': self.base}, {'sha': self.head}], 'tree': {'sha': self.receipt['tree']}}
 
@@ -142,6 +142,31 @@ class MergeBoundaries(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'deployment refused'):
             self.run_merge([self.pull, {'id': 9, 'state': 'active'}, self.pull, {'object': {'sha': self.base}},
                             {'merged': True, 'sha': self.merged}, commit])
+
+    def test_behind_base_receipt_is_accepted_and_merge_checks_parents_only(self):
+        behind = {'tree': 'd'*40, 'behind': True}
+        commit = {'parents': [{'sha': self.base}, {'sha': self.head}], 'tree': {'sha': 'e'*40}}
+        with patch.object(reconcile, 'api', side_effect=[self.pull, {'id': 9, 'state': 'active'}, self.pull,
+                {'object': {'sha': self.base}}, {'merged': True, 'sha': self.merged}, commit,
+                {'object': {'sha': self.merged}}, {'object': {'sha': self.merged}}, None]), \
+                patch.object(reconcile, 'pages', side_effect=[[DependencyGroups().commit()], [{'filename': 'bun.lock'}]]), \
+                patch.object(reconcile, 'ci_evidence', return_value=('ready', 'fixture', behind)):
+            self.assertEqual(reconcile.inspect(self.repo, 7, self.base, self.policy, True)['state'], 'merged')
+
+    def test_integration_receipt_for_older_base_is_valid_but_flagged(self):
+        run = {'id': 5, 'run_attempt': 1}
+        receipt = {'version': 1, 'repository': self.repo, 'run_id': 5, 'attempt': 1, 'job': 'test',
+                   'head': self.head, 'base': 'e'*40, 'commit': 'f'*40, 'tree': 'd'*40}
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as archive:
+            archive.writestr('fleet-integration.json', json.dumps(receipt))
+        artifacts = [{'name': 'fleet-integration-5-1', 'id': 8, 'expired': False, 'size_in_bytes': 10}]
+        with patch.object(reconcile, 'pages', return_value=artifacts), \
+                patch.object(reconcile, 'api', return_value=buffer.getvalue()) as api:
+            self.assertEqual(reconcile.integration(self.repo, self.head, self.base, run, self.policy), {**receipt, 'behind': True})
+            self.assertEqual(api.call_count, 1)
+            with self.assertRaises(ValueError):
+                reconcile.integration(self.repo, 'e'*40, self.base, run, self.policy)
 
     def test_event_names_do_not_grant_merge_authority(self):
         with patch.object(reconcile, 'api', return_value={'path': '.github/workflows/other.yml', 'event': 'pull_request', 'status': 'completed'}) as api:
