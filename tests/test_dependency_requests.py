@@ -153,12 +153,16 @@ class DependencyRequests(unittest.TestCase):
                 receipt={'tree':'d'*40, 'behind': True})
 
     def test_conflict_or_unknown_mergeability_never_merges(self):
-        for change, state in (({'mergeable_state':'dirty'}, 'blocked'), ({'mergeable': False}, 'blocked'),
-                              ({'mergeable': None}, 'waiting')):
+        for change, state in (({'mergeable_state':'dirty'}, 'blocked'), ({'mergeable': False}, 'blocked')):
             with self.subTest(change=change):
                 result, api = self.inspect([self.pull | change])
                 self.assertEqual(result['state'], state)
                 api.assert_called_once()
+        unknown = self.pull | {'mergeable': None}
+        with patch.object(module, 'sleep'):
+            result, api = self.inspect([unknown] * 4)
+        self.assertEqual(result['state'], 'waiting')
+        self.assertEqual(api.call_count, 4)
 
     def patch_for(self, removed, added):
         return {'filename': '.github/workflows/dependency-policy.yml', 'status': 'modified',

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 import zipfile
 
 
@@ -22,6 +23,9 @@ source_spec.loader.exec_module(source_config)
 SHA = re.compile(r'[a-f0-9]{40}')
 WORKFLOW = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\.ya?ml')
 MAX_BYTES = 1024 * 1024
+# GitHub computes mergeability lazily; the first read after main moves is often null.
+MERGEABLE_RETRY_DELAYS = (2, 4, 8)
+sleep = time.sleep
 
 
 class UnsignedDependabotCommit(ValueError):
@@ -277,6 +281,15 @@ def inspect(repo, number, base, policy, apply=False):
         return {**result, 'state': 'review', 'reason': 'merge policy changes require review'}
     if native and any(f['filename'] == '.github/workflows/' + policy['ci_workflow'] and not pin_only(f) for f in files):
         return {**result, 'state': 'review', 'reason': 'changes to required PR checks require review'}
+    for delay in MERGEABLE_RETRY_DELAYS:
+        if pull.get('mergeable') is not None:
+            break
+        sleep(delay)
+        pull = api(f'repos/{repo}/pulls/{number}')
+        if pull['head']['sha'] != head:
+            return {**result, 'state': 'stale', 'reason': 'head moved while waiting for mergeability'}
+        if pull.get('state') != 'open' or pull.get('draft'):
+            return {**result, 'state': 'excluded', 'reason': 'not an open same-repository Dependabot update to main'}
     if pull.get('mergeable_state') == 'dirty' or pull.get('mergeable') is False:
         return {**result, 'state': 'blocked', 'reason': 'merge conflict requires a bot rebase'}
     if pull.get('mergeable') is None:
@@ -369,8 +382,11 @@ def main():
             row = {'pull_request': number, 'state': 'error', 'reason': str(error)[:1000]}
         rows.append(row)
         print(json.dumps(row), flush=True)
-        if row['state'] == 'merged':
-            break  # Remaining PRs need a new integration against the new main.
+        if row['state'] in ('merged', 'delivery-error'):
+            # Main moved by our own merge; later PRs are inspected against the new main.
+            base = api(f'repos/{repo}/git/ref/heads/main')['object']['sha']
+            if not SHA.fullmatch(base):
+                raise ValueError('invalid main identity')
     report = {'version': 1, 'repository': repo, 'base': base,
               'observed_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'pull_requests': rows}
     write_report(args.output, report)
