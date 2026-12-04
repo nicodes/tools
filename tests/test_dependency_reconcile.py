@@ -124,6 +124,58 @@ class MergeBoundaries(unittest.TestCase):
         self.assertEqual(api.call_args_list[4].args, (f'repos/{self.repo}/pulls/7/merge', 'PUT', {'sha': self.head, 'merge_method': 'merge'}))
         self.assertEqual(api.call_args_list[-1].args, (f'repos/{self.repo}/actions/workflows/9/dispatches', 'POST', {'ref': 'main'}))
 
+    def test_mergeability_is_refetched_until_computed(self):
+        unknown = {**self.pull, 'mergeable': None, 'mergeable_state': 'unknown'}
+        with patch.object(reconcile, 'sleep') as sleep:
+            result, api = self.run_merge([unknown, unknown, self.pull], apply=False)
+        self.assertEqual(result['state'], 'ready')
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 4])
+        self.assertEqual(api.call_count, 3)
+
+    def test_mergeability_that_never_resolves_waits_without_real_sleep(self):
+        unknown = {**self.pull, 'mergeable': None, 'mergeable_state': 'unknown'}
+        with patch.object(reconcile, 'sleep') as sleep:
+            result, api = self.run_merge([unknown] * 4, apply=False)
+        self.assertEqual(result['state'], 'waiting')
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 4, 8])
+        self.assertEqual(api.call_count, 4)
+
+    def run_main(self, rows, refs):
+        """Run main() over PRs 7, 8, ... with inspect stubbed; returns (calls, report rows)."""
+        calls = []
+        def fake_inspect(repo, number, base, policy, apply):
+            calls.append((number, base))
+            return rows[number]
+        responses = [{'object': {'sha': r}} for r in refs]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)/'report.json'
+            environment = {'GITHUB_REPOSITORY': self.repo, 'GITHUB_EVENT_PATH': str(Path(directory)/'e.json'),
+                           'GITHUB_EVENT_NAME': 'schedule'}
+            Path(environment['GITHUB_EVENT_PATH']).write_text('{}')
+            with patch.dict(os.environ, environment), \
+                    patch('sys.argv', ['reconcile', '--apply', '--output', str(output)]), \
+                    patch.object(reconcile, 'api', side_effect=responses), \
+                    patch.object(reconcile, 'contents', return_value=self.policy), \
+                    patch.object(reconcile, 'candidates', return_value=list(rows)), \
+                    patch.object(reconcile, 'inspect', side_effect=fake_inspect), \
+                    patch('builtins.print'):
+                reconcile.main()
+            return calls, json.loads(output.read_text())['pull_requests']
+
+    def test_queue_drains_through_consecutive_merges_on_refreshed_base(self):
+        second = 'd'*40
+        rows = {7: {'pull_request': 7, 'state': 'merged'}, 8: {'pull_request': 8, 'state': 'merged'}}
+        calls, report = self.run_main(rows, [self.base, self.merged, second])
+        self.assertEqual(calls, [(7, self.base), (8, self.merged)])
+        self.assertEqual([r['pull_request'] for r in report], [7, 8])
+
+    def test_loop_continues_after_merge_and_records_blocked_and_review(self):
+        rows = {7: {'pull_request': 7, 'state': 'merged'}, 8: {'pull_request': 8, 'state': 'blocked'},
+                9: {'pull_request': 9, 'state': 'review'}}
+        calls, report = self.run_main(rows, [self.base, self.merged])
+        self.assertEqual(calls, [(7, self.base), (8, self.merged), (9, self.merged)])
+        self.assertEqual([r['state'] for r in report], ['merged', 'blocked', 'review'])
+
     def test_waiting_failed_stale_and_read_only_never_mutate(self):
         for state in ('waiting', 'blocked', 'stale', 'ready'):
             with self.subTest(state=state):
