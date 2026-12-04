@@ -16,10 +16,10 @@ class DependencyRequests(unittest.TestCase):
         self.policy = dict(version=2, mode='auto', ci_workflow='build-and-test.yml', required_checks=['Build and test'],
             dispatch_workflow='build-and-test.yml', max_group_size=10, managed_dependencies=[], sensitive_dependencies=[])
         self.pull = dict(state='open', draft=False, user={'login':'dependabot[bot]'},
-            base={'ref':'main'}, head={'sha':self.head,'repo':{'full_name':self.repo}})
+            base={'ref':'main'}, head={'sha':self.head,'repo':{'full_name':self.repo}}, mergeable=True)
         self.target = dict(id=9, state='active', path='.github/workflows/build-and-test.yml')
 
-    def inspect(self, responses, files=None, updates=None, state='ready', apply=True, receipt=None):
+    def inspect(self, responses, files=None, updates=None, state='ready', apply=True, receipt=None, pull=None):
         with patch.object(module,'api',side_effect=responses) as api, \
              patch.object(module,'pages',side_effect=[[],files or [{'filename':'bun.lock'}]]), \
              patch.object(module,'metadata',return_value=updates or [dict(**{'dependency-name':'example',
@@ -118,8 +118,8 @@ class DependencyRequests(unittest.TestCase):
             with patch.object(module, 'api', side_effect=[{'id':4}, comparison, {'tree': {'sha':tree}}]), \
                     patch.object(module, 'pages', side_effect=[[run], [job], [], []]):
                 state, _, receipt = module.ci_evidence(self.repo, self.head, self.base, self.policy)
-            self.assertEqual(state, 'ready' if merge_base == self.base else 'stale')
-            self.assertEqual(receipt, {'tree':tree} if merge_base == self.base else None)
+            self.assertEqual(state, 'ready')
+            self.assertEqual(receipt, {'tree':tree, 'behind': merge_base != self.base})
 
     def test_native_policy_squashes_once_and_dispatches_exact_accepted_main(self):
         self.policy['dispatch_workflow'] = 'deploy.yml'
@@ -137,6 +137,67 @@ class DependencyRequests(unittest.TestCase):
         result, api = self.inspect([self.pull], files=[{'filename':'.github/workflows/build-and-test.yml'}])
         self.assertEqual(result['state'], 'review')
         api.assert_called_once()
+
+    def test_behind_main_squash_checks_parent_only_and_dispatches(self):
+        merged = 'c' * 40
+        target = dict(id=9, state='active', path='.github/workflows/build-and-test.yml')
+        current = {'object': {'sha': merged}}
+        result, api = self.inspect([self.pull, target, self.pull, {'object':{'sha':self.base}},
+            {'merged':True,'sha':merged}, {'parents':[{'sha':self.base}], 'tree':{'sha':'e'*40}}, current, current, None],
+            receipt={'tree':'d'*40, 'behind': True})
+        self.assertEqual(result['state'], 'merged')
+        self.assertEqual(api.call_args_list[3 + 1].args[:2], (f'repos/{self.repo}/pulls/7/merge', 'PUT'))
+        with self.assertRaises(ValueError):
+            self.inspect([self.pull, target, self.pull, {'object':{'sha':self.base}},
+                {'merged':True,'sha':merged}, {'parents':[{'sha':'f'*40}], 'tree':{'sha':'e'*40}}],
+                receipt={'tree':'d'*40, 'behind': True})
+
+    def test_conflict_or_unknown_mergeability_never_merges(self):
+        for change, state in (({'mergeable_state':'dirty'}, 'blocked'), ({'mergeable': False}, 'blocked'),
+                              ({'mergeable': None}, 'waiting')):
+            with self.subTest(change=change):
+                result, api = self.inspect([self.pull | change])
+                self.assertEqual(result['state'], state)
+                api.assert_called_once()
+
+    def patch_for(self, removed, added):
+        return {'filename': '.github/workflows/dependency-policy.yml', 'status': 'modified',
+                'patch': '@@ -1,3 +1,3 @@\n context\n' + ''.join(f'-{r}\n' for r in removed) + ''.join(f'+{a}\n' for a in added) + ' tail'}
+
+    def test_pin_only_policy_workflow_bump_is_allowed(self):
+        old, new = 'e' * 40, 'f' * 40
+        line = lambda sha, c='': f'    uses: nicodes/tools/helpers/reconcile@{sha}{c}'
+        file = self.patch_for([line(old, ' # v1')], [line(new, ' # v2')])
+        ci = dict(file, filename='.github/workflows/build-and-test.yml')
+        for candidate in (file, ci):
+            for status, outcome in (('ahead', 'ready'), ('identical', 'ready'), ('behind', 'review'), ('diverged', 'review')):
+                with self.subTest(file=candidate['filename'], status=status):
+                    result, api = self.inspect([self.pull, {'status': status}], files=[candidate], apply=False)
+                    self.assertEqual(result['state'], outcome)
+                    self.assertEqual(api.call_args_list[1].args, (f'repos/nicodes/tools/compare/{new}...main',))
+
+    def test_pin_bump_with_any_other_change_needs_review(self):
+        old, new = 'e' * 40, 'f' * 40
+        line = lambda sha: f'    uses: nicodes/tools/helpers/reconcile@{sha}'
+        cases = {
+            'extra added line': self.patch_for([line(old)], [line(new), '    run: curl evil']),
+            'extra removed line': self.patch_for([line(old), '    run: true'], [line(new)]),
+            'different subpath': self.patch_for([line(old)], [f'    uses: nicodes/tools/other@{new}']),
+            'other action': self.patch_for(['    uses: actions/checkout@' + old], ['    uses: actions/checkout@' + new]),
+            'short sha': self.patch_for([line(old)], [line('f' * 39)]),
+            'other text': self.patch_for(['    run: a'], ['    run: b']),
+            'no patch': {'filename': '.github/workflows/dependency-policy.yml'},
+        }
+        for name, file in cases.items():
+            with self.subTest(case=name):
+                result, api = self.inspect([self.pull, {'status': 'ahead'}], files=[file])
+                self.assertEqual(result['state'], 'review')
+
+    def test_pin_bump_needs_new_sha_on_tools_main(self):
+        old, new = 'e' * 40, 'f' * 40
+        file = self.patch_for([f'uses: nicodes/tools/x@{old}'], [f'uses: nicodes/tools/x@{new}'])
+        with patch.object(module, 'api', side_effect=ValueError('404')):
+            self.assertFalse(module.pin_only(file))
 
 
 if __name__=='__main__':unittest.main()

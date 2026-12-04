@@ -143,7 +143,9 @@ def integration(repo, head, base, run, policy):
             or not SHA.fullmatch(receipt.get('commit', '')) or not SHA.fullmatch(receipt.get('tree', ''))):
         raise ValueError('integration receipt does not match this CI attempt')
     if receipt.get('base') != base:
-        return None
+        # Behind main is acceptable: GitHub's conflict check plus green CI decide,
+        # and the merged-main workflow tests the real merged result.
+        return {**receipt, 'behind': True}
     commit = api(f"repos/{repo}/git/commits/{receipt['commit']}")
     if ([p.get('sha') for p in commit.get('parents', [])] != [base, head]
             or commit.get('tree', {}).get('sha') != receipt['tree']):
@@ -203,17 +205,50 @@ def ci_evidence(repo, head, base, policy):
         return 'waiting', 'an external status is pending', None
     if policy['version'] == 2:
         comparison = api(f'repos/{repo}/compare/{base}...{head}')
-        if (comparison.get('status') != 'ahead'
-                or comparison.get('merge_base_commit', {}).get('sha') != base):
-            return 'stale', 'PR head must incorporate current main before a native merge', None
+        behind = (comparison.get('status') != 'ahead'
+                  or comparison.get('merge_base_commit', {}).get('sha') != base)
         tree = api(f'repos/{repo}/git/commits/{head}').get('tree', {}).get('sha', '')
         if not SHA.fullmatch(tree):
             raise ValueError('PR head must identify one immutable tree')
-        return 'ready', 'complete current PR checks passed', {'tree': tree}
+        return 'ready', 'complete current PR checks passed', {'tree': tree, 'behind': behind}
     receipt = integration(repo, head, base, run, policy)
-    if receipt is None:
-        return 'stale', 'CI tested an older base; rebase and rerun required', None
     return 'ready', 'all required checks and current-base integration passed', receipt
+
+
+PIN = re.compile(r'(\s*(?:-\s*)?uses:\s*nicodes/tools/[A-Za-z0-9_./-]+@)([a-f0-9]{40})(\s*#.*)?')
+
+
+def pin_only(file):
+    """True when the patch only moves nicodes/tools pins to commits on tools main."""
+    patch = file.get('patch')
+    if not isinstance(patch, str) or not patch or file.get('status') not in (None, 'modified'):
+        return False
+    removed, added = [], []
+    for line in patch.split('\n'):
+        if line.startswith('@@') or line.startswith(' ') or line.startswith('\\') or not line:
+            continue
+        if line[0] == '-':
+            removed.append(line[1:])
+        elif line[0] == '+':
+            added.append(line[1:])
+        else:
+            return False
+    if not removed or len(removed) != len(added):
+        return False
+    shas = set()
+    for old, new in zip(removed, added):
+        old, new = PIN.fullmatch(old.rstrip()), PIN.fullmatch(new.rstrip())
+        if not old or not new or old[1] != new[1]:
+            return False
+        shas.add(new[2])
+    for sha in shas:
+        try:
+            status = api(f'repos/nicodes/tools/compare/{sha}...main').get('status')
+        except ValueError:
+            return False
+        if status not in ('ahead', 'identical'):
+            return False
+    return True
 
 
 def inspect(repo, number, base, policy, apply=False):
@@ -236,12 +271,16 @@ def inspect(repo, number, base, policy, apply=False):
             return {**result, 'state': 'review', 'reason': reason}
     files = pages(f'repos/{repo}/pulls/{number}/files')
     native = policy['version'] == 2
-    if not files or any(f['filename'] in ('.github/dependency-policy.toml', '.github/workflows/dependency-policy.yml', '.github/workflows/dependabot.yml', 'cookbook.toml', 'Makefile', 'mise.toml', '.mise.toml') for f in files):
+    if not files or any(f['filename'] in ('.github/dependency-policy.toml', '.github/workflows/dependabot.yml', 'cookbook.toml', 'Makefile', 'mise.toml', '.mise.toml') for f in files):
         return {**result, 'state': 'review', 'reason': 'merge policy changes require review'}
-    if native and any(f['filename'] == '.github/workflows/' + policy['ci_workflow'] for f in files):
+    if any(f['filename'] == '.github/workflows/dependency-policy.yml' and not pin_only(f) for f in files):
+        return {**result, 'state': 'review', 'reason': 'merge policy changes require review'}
+    if native and any(f['filename'] == '.github/workflows/' + policy['ci_workflow'] and not pin_only(f) for f in files):
         return {**result, 'state': 'review', 'reason': 'changes to required PR checks require review'}
-    if pull.get('mergeable_state') == 'dirty':
+    if pull.get('mergeable_state') == 'dirty' or pull.get('mergeable') is False:
         return {**result, 'state': 'blocked', 'reason': 'merge conflict requires a bot rebase'}
+    if pull.get('mergeable') is None:
+        return {**result, 'state': 'waiting', 'reason': 'GitHub has not computed mergeability yet'}
     state, reason, receipt = ci_evidence(repo, head, base, policy)
     result.update(state=state, reason=reason)
     if state != 'ready' or not apply:
@@ -262,8 +301,10 @@ def inspect(repo, number, base, policy, apply=False):
         raise ValueError('GitHub did not confirm the exact-head merge')
     commit = api(f"repos/{repo}/git/commits/{merged['sha']}")
     parents = [base] if native else [base, head]
+    # A PR behind main cannot reproduce the tested tree; the main workflow tests
+    # the real merged result. Parents still prove base plus this exact head.
     if ([p.get('sha') for p in commit.get('parents', [])] != parents
-            or commit.get('tree', {}).get('sha') != receipt['tree']):
+            or (not receipt.get('behind') and commit.get('tree', {}).get('sha') != receipt['tree'])):
         raise ValueError('merged tree differs from tested integration; deployment refused')
     if api(f'repos/{repo}/git/ref/heads/main')['object']['sha'] != merged['sha']:
         raise ValueError('main moved after merge; verify the newer main deployment')
