@@ -47,7 +47,7 @@ jobs:
         GH_TOKEN: ${{ github.token }}
       timeout-minutes: 5
     - name: Prepare native Podman
-      uses: nicodes/tools/podman-ci@017e6b78a07778b98706b663d5f75dff96649419
+      uses: nicodes/tools/podman-ci@bba03a582988f7c8accfd023588099554a085794
       if: inputs.scan-images
     - name: Prepare private registry read authority
       timeout-minutes: 3
